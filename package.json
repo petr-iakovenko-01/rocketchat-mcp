@@ -1,0 +1,46 @@
+{
+  "name": "rocketchat-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for Rocket.Chat: read, search and send messages via the REST API (Personal Access Token, 2FA aware).",
+  "license": "MIT",
+  "author": "Petr Iakovenko",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/petr-iakovenko-01/rocketchat-mcp.git"
+  },
+  "homepage": "https://github.com/petr-iakovenko-01/rocketchat-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/petr-iakovenko-01/rocketchat-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "rocketchat",
+    "rocket.chat",
+    "claude-code",
+    "opencode"
+  ],
+  "type": "module",
+  "bin": {
+    "rocketchat-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "inspect": "npx -y @modelcontextprotocol/inspector node dist/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
+  }
+}
