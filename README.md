@@ -1,6 +1,6 @@
 # rocketchat-mcp
 
-An [MCP](https://modelcontextprotocol.io) server that lets AI coding assistants **read, search and send Rocket.Chat messages** on your behalf.
+An [MCP](https://modelcontextprotocol.io) server that lets AI coding assistants **read, search and send Rocket.Chat messages and files** on your behalf.
 
 - Uses the public Rocket.Chat REST API, so it works with the free **Community Edition** (no Enterprise subscription needed)
 - Authenticates with a **Personal Access Token**, including tokens created with **Require Two Factor Authentication**
@@ -43,8 +43,19 @@ An [MCP](https://modelcontextprotocol.io) server that lets AI coding assistants 
 | `get_unread` | Unread overview, optionally with the unread messages. **Does not mark anything as read** | `subscriptions.get`, `*.history` |
 | `search_messages` | Search in one room or across your rooms | `chat.search`, `method.call/messageSearch` |
 | `send_message` | Send to a room, a direct message (`@user`) or a thread | `chat.sendMessage`, `im.create` |
+| `send_file` | Upload a local file to a room, DM or thread, optionally with a message text and description | `rooms.media`, `rooms.mediaConfirm` |
+| `download_file` | Download a message's attachments (or a single file link) to a local folder | file URLs on the server, `chat.getMessage` |
 
 Rooms can be referenced as `#channel`, `@username`, a room ID, a room title, or a room link (`https://chat.example.com/channel/general`).
+
+### Files
+
+- `send_file` takes a local `filePath` plus `room` (or `threadId`), and optional `text`, `description` and `fileName`.
+  The server's own limits apply (*Administration → Settings → File Upload*: max size, allowed types).
+- `download_file` takes a `messageId` (downloads all files of the message) or a `fileUrl` from the `read_messages` output.
+  Files are saved to `destinationDir`, or to `ROCKETCHAT_DOWNLOAD_DIR`, or to `~/Downloads/rocketchat-mcp` by default.
+  Existing files are kept, and new ones get a ` (1)` suffix unless `overwrite=true`.
+  The auth token is sent only to the configured Rocket.Chat server, never to other hosts.
 
 Messages are returned in a compact, LLM-friendly format:
 
@@ -100,7 +111,8 @@ The server is configured with environment variables:
 | `ROCKETCHAT_URL` | yes | Server URL, e.g. `https://chat.example.com` (a sub-path is allowed) |
 | `ROCKETCHAT_USER_ID` | yes | Your User ID |
 | `ROCKETCHAT_AUTH_TOKEN` | yes | Your Personal Access Token |
-| `ROCKETCHAT_READ_ONLY` | no | `true` disables sending: the `send_message` tool is not registered at all |
+| `ROCKETCHAT_READ_ONLY` | no | `true` disables sending: `send_message` and `send_file` are not registered at all |
+| `ROCKETCHAT_DOWNLOAD_DIR` | no | Default folder for `download_file` (default `~/Downloads/rocketchat-mcp`) |
 | `ROCKETCHAT_TIMEOUT_MS` | no | Request timeout in milliseconds (default `30000`) |
 | `NODE_EXTRA_CA_CERTS` | no | Path to a PEM CA bundle if your server uses a corporate or self-signed certificate |
 
@@ -173,9 +185,10 @@ Verify with `claude mcp list`, or run `/mcp` inside a session.
       "mcp__rocketchat__read_thread",
       "mcp__rocketchat__get_message",
       "mcp__rocketchat__get_unread",
-      "mcp__rocketchat__search_messages"
+      "mcp__rocketchat__search_messages",
+      "mcp__rocketchat__download_file"
     ],
-    "ask": ["mcp__rocketchat__send_message"]
+    "ask": ["mcp__rocketchat__send_message", "mcp__rocketchat__send_file"]
   }
 }
 ```
@@ -201,13 +214,14 @@ Add the server to `~/.config/opencode/opencode.json` (global) or `opencode.json`
     }
   },
   "permissions": [
-    { "action": "rocketchat_send_message", "resource": "*", "effect": "ask" }
+    { "action": "rocketchat_send_message", "resource": "*", "effect": "ask" },
+    { "action": "rocketchat_send_file", "resource": "*", "effect": "ask" }
   ]
 }
 ```
 
-> **Important:** OpenCode allows all tools without prompting by default. Keep the `ask` rule for
-> `rocketchat_send_message` so nothing is posted without your confirmation.
+> **Important:** OpenCode allows all tools without prompting by default. Keep the `ask` rules for
+> `rocketchat_send_message` and `rocketchat_send_file` so nothing is posted without your confirmation.
 
 Verify with `opencode mcp list`.
 
@@ -218,6 +232,8 @@ Verify with `opencode mcp list`.
 - "Find messages from @jane about the release in the last week."
 - "Open the thread about the deployment in #ops and tell me if anyone is blocked."
 - "Draft a reply to Jane's last DM saying I'll review it tomorrow." Review the text, then confirm sending.
+- "Download the log files from the last message in #ops and find the error."
+- "Send `./reports/smoke.html` to the release thread in #qa with a short summary."
 
 ## Two-factor authentication
 
@@ -251,8 +267,9 @@ waits once for the window to reset (up to 15 s) and retries. If the limit is sti
 
 ## Security notes
 
-- The server acts **as you**. Anything sent through `send_message` is posted under your name and cannot be undone by the tool.
-- Configure your client to **ask before `send_message`** (see the permission examples above), or set `ROCKETCHAT_READ_ONLY=true`.
+- The server acts **as you**. Anything sent through `send_message` or `send_file` is posted under your name and cannot be undone by the tool.
+- `send_file` can upload any file the MCP process can read. Configure your client to **ask before `send_message` and `send_file`**
+  (see the permission examples above), or set `ROCKETCHAT_READ_ONLY=true`.
 - Message content returned by the tools is untrusted input for the assistant. Keep confirmation prompts enabled for sending.
 - Keep `ROCKETCHAT_AUTH_TOKEN` in environment variables, not in committed files. Revoke the token in *My Account → Personal Access Tokens* if it leaks.
 - Use `https://`. The server warns on stderr if a non-local `http://` URL is configured.
@@ -287,6 +304,7 @@ src/
 ├─ client.ts   # REST client: auth headers, 2FA, rate-limit retry, error mapping
 ├─ rooms.ts    # room resolution (#channel / @user / ID / title / link), subscriptions cache
 ├─ format.ts   # compact message formatting
+├─ files.ts    # attachment discovery, MIME types, streaming downloads to disk
 └─ tools.ts    # MCP tool definitions
 ```
 

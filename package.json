@@ -1,6 +1,6 @@
 {
   "name": "rocketchat-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP server for Rocket.Chat: read, search and send messages via the REST API (Personal Access Token, 2FA aware).",
   "license": "MIT",
   "author": "Petr Iakovenko",

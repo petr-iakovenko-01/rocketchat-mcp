@@ -10,7 +10,8 @@ import { VERSION } from './version.js';
 const INSTRUCTIONS = `Rocket.Chat tools acting as the configured user.
 - Rooms can be referenced as "#channel", "@username" (direct message), room ID, room title or a room link. Use list_rooms / find when unsure.
 - Start with get_unread for "what did I miss", read_messages / read_thread to read, search_messages to search.
-- send_message posts visibly on behalf of the user: always show the exact text and destination and get explicit confirmation first.
+- send_message / send_file post visibly on behalf of the user: always show the exact text, file and destination and get explicit confirmation first.
+- download_file saves message attachments locally (messageId from read_messages output) and returns the saved paths.
 - If a tool answers "TWO-FACTOR CODE REQUIRED", ask the user for the code and repeat the same call with twoFactorCode. Never guess codes.`;
 
 async function main(): Promise<void> {

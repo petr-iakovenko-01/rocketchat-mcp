@@ -6,9 +6,18 @@ export interface RcUser {
   name?: string;
 }
 
+export interface RcFile {
+  _id: string;
+  name?: string;
+  type?: string;
+  size?: number;
+}
+
 export interface RcAttachment {
+  type?: string;
   title?: string;
   title_link?: string;
+  title_link_download?: boolean;
   text?: string;
   description?: string;
   author_name?: string;
@@ -31,6 +40,8 @@ export interface RcMessage {
   pinned?: boolean;
   drid?: string;
   attachments?: RcAttachment[];
+  file?: RcFile;
+  files?: RcFile[];
   reactions?: Record<string, { usernames?: string[] }>;
 }
 
@@ -89,11 +100,11 @@ function formatAttachment(a: RcAttachment, depth = 0): string[] {
 
 /**
  * Compact, LLM-friendly representation of a message:
- *   [2026-12-01 10:22:33] #general @ivan (Ivan Petrov): text
+ *   [2026-12-01 10:22:33] (in #general) @ivan (Ivan Petrov): text
  *       id=abc thread=xyz replies=3 edited
  */
 export function formatMessage(m: RcMessage, opts: { roomLabel?: string } = {}): string {
-  const prefix = `[${formatTime(m.ts)}]${opts.roomLabel ? ` ${opts.roomLabel}` : ''}`;
+  const prefix = `[${formatTime(m.ts)}]${opts.roomLabel ? ` (in ${opts.roomLabel})` : ''}`;
   const who = userLabel(m.u);
   const lines: string[] = [];
 

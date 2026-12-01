@@ -80,6 +80,57 @@ export class RocketChatClient {
     return this.request<T>('POST', endpoint, { body, twoFactor });
   }
 
+  /** multipart/form-data POST (file uploads). Uses a longer timeout. */
+  postForm<T>(endpoint: string, form: FormData, twoFactor?: TwoFactorInput): Promise<T> {
+    return this.request<T>('POST', endpoint, { body: form, twoFactor, timeoutMs: this.config.timeoutMs * 20 });
+  }
+
+  /**
+   * Downloads a file hosted on the Rocket.Chat server (e.g. "/file-upload/<id>/<name>").
+   * Auth is sent only to the configured server origin.
+   */
+  async fetchFile(pathOrUrl: string): Promise<Response> {
+    const url = this.resolveServerUrl(pathOrUrl);
+    const headers: Record<string, string> = {
+      'X-User-Id': this.config.userId,
+      'X-Auth-Token': this.config.authToken,
+      // The file-upload route historically authenticates via these cookies.
+      Cookie: `rc_uid=${this.config.userId}; rc_token=${this.config.authToken}`,
+      'User-Agent': `rocketchat-mcp/${VERSION}`,
+    };
+    let res: Response;
+    try {
+      res = await fetch(url, { headers, signal: AbortSignal.timeout(this.config.timeoutMs * 20) });
+    } catch (err) {
+      throw networkError(err, url, this.config.timeoutMs * 20);
+    }
+    if (res.status === 429) {
+      throw new RateLimitError('Too many requests', retryAfterMs(res, undefined));
+    }
+    if (!res.ok || !res.body) {
+      await res.body?.cancel();
+      const reason = res.status === 403 || res.status === 401 ? 'no access to this file' : res.statusText;
+      throw new RocketChatApiError(`Download of ${url.pathname} failed: HTTP ${res.status} (${reason})`, res.status);
+    }
+    return res;
+  }
+
+  /** Absolute URL for a server path, honoring a sub-path in ROCKETCHAT_URL. Rejects foreign origins. */
+  resolveServerUrl(pathOrUrl: string): URL {
+    const base = new URL(this.config.url);
+    if (/^https?:\/\//i.test(pathOrUrl)) {
+      const url = new URL(pathOrUrl);
+      if (url.origin !== base.origin) {
+        throw new Error(`Only files hosted on ${base.origin} can be downloaded (got ${url.origin}).`);
+      }
+      return url;
+    }
+    const basePath = base.pathname.replace(/\/+$/, '');
+    const rel = pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`;
+    const prefix = basePath && !rel.startsWith(`${basePath}/`) ? basePath : '';
+    return new URL(base.origin + prefix + rel);
+  }
+
   /** Calls a server (DDP) method through the REST bridge `POST /api/v1/method.call/:method`. */
   async callMethod<T>(method: string, params: unknown[], twoFactor?: TwoFactorInput): Promise<T> {
     const payload = { msg: 'method', id: String(Date.now()), method, params };
@@ -126,16 +177,19 @@ export class RocketChatClient {
   private async request<T>(
     method: 'GET' | 'POST',
     endpoint: string,
-    opts: { query?: Query; body?: unknown; twoFactor?: TwoFactorInput },
+    opts: { query?: Query; body?: unknown; twoFactor?: TwoFactorInput; timeoutMs?: number },
   ): Promise<T> {
     const url = this.buildUrl(endpoint, opts.query);
+    const timeoutMs = opts.timeoutMs ?? this.config.timeoutMs;
+    const isForm = opts.body instanceof FormData;
     const headers: Record<string, string> = {
       'X-User-Id': this.config.userId,
       'X-Auth-Token': this.config.authToken,
       Accept: 'application/json',
       'User-Agent': `rocketchat-mcp/${VERSION}`,
     };
-    if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+    // For FormData fetch sets multipart Content-Type with boundary itself.
+    if (opts.body !== undefined && !isForm) headers['Content-Type'] = 'application/json';
 
     const code = opts.twoFactor?.code?.replace(/\s+/g, '');
     if (code) {
@@ -149,11 +203,11 @@ export class RocketChatClient {
         res = await fetch(url, {
           method,
           headers,
-          body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
-          signal: AbortSignal.timeout(this.config.timeoutMs),
+          body: opts.body === undefined ? undefined : isForm ? (opts.body as FormData) : JSON.stringify(opts.body),
+          signal: AbortSignal.timeout(timeoutMs),
         });
       } catch (err) {
-        throw networkError(err, url, this.config.timeoutMs);
+        throw networkError(err, url, timeoutMs);
       }
 
       const text = await res.text();

@@ -1,3 +1,5 @@
+import { readFile, stat } from 'node:fs/promises';
+import path from 'node:path';
 import * as z from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
@@ -10,6 +12,14 @@ import {
   type TwoFactorInput,
 } from './client.js';
 import type { Config } from './config.js';
+import {
+  defaultDownloadDir,
+  fileRefsFromMessage,
+  formatBytes,
+  guessMimeType,
+  saveResponse,
+  type FileRef,
+} from './files.js';
 import { formatMessage, normalizeDateInput, toDate, toIso, type RcMessage } from './format.js';
 import {
   historyEndpoint,
@@ -114,6 +124,21 @@ function chronological(messages: RcMessage[]): RcMessage[] {
 
 interface HistoryResponse {
   messages?: RcMessage[];
+}
+
+/** Destination for sending: explicit room, or the room of the thread root message. */
+async function resolveSendTarget(
+  { client, rooms }: Services,
+  room: string | undefined,
+  threadId: string | undefined,
+  tf: TwoFactorInput | undefined,
+): Promise<ResolvedRoom> {
+  if (room) return rooms.resolve(room, { createDirect: true, twoFactor: tf });
+  if (threadId) {
+    const { message } = await client.get<{ message: RcMessage }>('chat.getMessage', { msgId: threadId }, tf);
+    return rooms.resolve(message.rid, { twoFactor: tf });
+  }
+  throw new Error('Provide "room" or "threadId".');
 }
 
 // ---------------------------------------------------------------------------
@@ -563,8 +588,126 @@ export function registerTools(server: McpServer, services: Services | { error: s
     },
   );
 
-  // ----- send_message -------------------------------------------------------
+  // ----- download_file ------------------------------------------------------
+  tool(
+    'download_file',
+    {
+      title: 'Download message attachments',
+      description:
+        'Downloads files attached to a Rocket.Chat message (all of them, or one by fileUrl) to a local folder and returns the saved paths. ' +
+        `Default folder: ROCKETCHAT_DOWNLOAD_DIR or ~/Downloads/rocketchat-mcp. Existing files are not overwritten unless overwrite=true.`,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    {
+      messageId: z.string().optional().describe('ID of the message with attachments (the "id=" value).'),
+      fileUrl: z
+        .string()
+        .optional()
+        .describe('A file link from read_messages output, e.g. "/file-upload/<id>/<name>" or a full URL on the Rocket.Chat server.'),
+      destinationDir: z.string().optional().describe('Folder to save into (created if missing).'),
+      fileName: z.string().optional().describe('Override the saved file name (only when downloading a single file).'),
+      overwrite: z.boolean().default(false),
+      ...twoFactorShape,
+    },
+    async (args, { client }) => {
+      const tf = tfOf(args);
+      let refs: FileRef[];
+      if (args.fileUrl) {
+        const last = args.fileUrl.split(/[?#]/)[0].split('/').filter(Boolean).pop() ?? 'file';
+        refs = [{ name: decodeURIComponent(last), url: args.fileUrl }];
+      } else if (args.messageId) {
+        const { message } = await client.get<{ message: RcMessage }>('chat.getMessage', { msgId: args.messageId }, tf);
+        refs = fileRefsFromMessage(message);
+        if (refs.length === 0) throw new Error(`Message ${args.messageId} has no file attachments.`);
+      } else {
+        throw new Error('Provide "messageId" or "fileUrl".');
+      }
+      if (args.fileName && refs.length > 1) {
+        throw new Error(`The message has ${refs.length} files; "fileName" can only be used for a single file (pass fileUrl).`);
+      }
+
+      const dir = path.resolve(args.destinationDir?.trim() || defaultDownloadDir());
+      const lines: string[] = [];
+      let failed = 0;
+      for (const ref of refs) {
+        try {
+          const res = await client.fetchFile(ref.url);
+          const saved = await saveResponse(res, dir, args.fileName ?? ref.name, args.overwrite);
+          lines.push(`saved: ${saved.path} (${formatBytes(saved.bytes)})`);
+        } catch (err) {
+          failed++;
+          lines.push(`failed: ${ref.name} - ${describeError(err)}`);
+        }
+      }
+      if (failed === refs.length) throw new Error(lines.join('\n'));
+      return [`Downloaded ${refs.length - failed} of ${refs.length} file(s) to ${dir}:`, ...lines].join('\n');
+    },
+  );
+
+  // ----- send_message / send_file -------------------------------------------
   if (!readOnly) {
+    tool(
+      'send_file',
+      {
+        title: 'Send a file to Rocket.Chat',
+        description:
+          'Uploads a local file AS THE USER to a room, direct message or thread, optionally with a message text. ' +
+          'Other people will see it immediately. Server-side limits (max size, allowed types) apply.',
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      {
+        filePath: z.string().min(1).describe('Path to the local file (absolute path recommended).'),
+        room: z
+          .string()
+          .optional()
+          .describe('Destination: "#channel", "@username" (opens a direct message if needed), room ID or title. Optional when threadId is given.'),
+        text: z.string().optional().describe('Message text sent together with the file.'),
+        description: z.string().optional().describe('File description.'),
+        threadId: z.string().optional().describe('Send into this thread (ID of the thread root message).'),
+        fileName: z.string().optional().describe('Name to show in Rocket.Chat instead of the local file name.'),
+        ...twoFactorShape,
+      },
+      async (args, s) => {
+        const { client, config } = s;
+        const tf = tfOf(args);
+        const filePath = path.resolve(args.filePath);
+        const info = await stat(filePath).catch(() => undefined);
+        if (!info) throw new Error(`File not found: ${filePath}`);
+        if (!info.isFile()) throw new Error(`Not a file: ${filePath}`);
+
+        const room = await resolveSendTarget(s, args.room, args.threadId, tf);
+        const name = args.fileName?.trim() || path.basename(filePath);
+        const form = new FormData();
+        form.append('file', new Blob([await readFile(filePath)], { type: guessMimeType(name) }), name);
+
+        const uploaded = await client.postForm<{ file?: { _id?: string } }>(
+          `rooms.media/${encodeURIComponent(room.id)}`,
+          form,
+          tf,
+        );
+        const fileId = uploaded.file?._id;
+        if (!fileId) throw new Error('Upload succeeded but the server returned no file id.');
+
+        const confirm: Record<string, string> = {};
+        if (args.text) confirm.msg = args.text;
+        if (args.description) confirm.description = args.description;
+        if (args.threadId) confirm.tmid = args.threadId;
+        const res = await client.post<{ message?: RcMessage }>(
+          `rooms.mediaConfirm/${encodeURIComponent(room.id)}/${encodeURIComponent(fileId)}`,
+          confirm,
+          tf,
+        );
+        const id = res.message?._id;
+        return [
+          `File "${name}" (${formatBytes(info.size)}) sent to ${roomLabel(room)}${args.threadId ? ` (thread ${args.threadId})` : ''}.`,
+          id ? `message id=${id}` : '',
+          id ? `link: ${permalink(config.url, room, id)}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+      },
+    );
+
     tool(
       'send_message',
       {
@@ -585,18 +728,11 @@ export function registerTools(server: McpServer, services: Services | { error: s
         alsoSendToRoom: z.boolean().default(false).describe('For thread replies: also show the reply in the main room.'),
         ...twoFactorShape,
       },
-      async (args, { client, rooms, config }) => {
+      async (args, s) => {
+        const { client, config } = s;
         const tf = tfOf(args);
         if (!args.text.trim()) throw new Error('Message text is empty.');
-        let room: ResolvedRoom;
-        if (args.room) {
-          room = await rooms.resolve(args.room, { createDirect: true, twoFactor: tf });
-        } else if (args.threadId) {
-          const { message } = await client.get<{ message: RcMessage }>('chat.getMessage', { msgId: args.threadId }, tf);
-          room = await rooms.resolve(message.rid, { twoFactor: tf });
-        } else {
-          throw new Error('Provide "room" or "threadId".');
-        }
+        const room = await resolveSendTarget(s, args.room, args.threadId, tf);
 
         const message: Record<string, unknown> = { rid: room.id, msg: args.text };
         if (args.threadId) {
